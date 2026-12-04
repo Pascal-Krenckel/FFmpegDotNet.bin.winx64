@@ -54,4 +54,4 @@ build/pack.sh 9.1 ./nupkgs
 
 ## License
 
-FFmpeg is licensed under the LGPL or GPL depending on the build; see `LICENSE.txt` inside each package's `ffmpeg/{os}-{arch}/` folder.
+Each package's license is the `LICENSE.txt` shipped in the BtbN build it was made from (package root and `ffmpeg/{os}-{arch}/`). For the current builds that is the GNU LGPL v3 for the `lgpl` packages and the GNU GPL v3 for the `gpl` packages, because BtbN builds FFmpeg with `--enable-version3`.

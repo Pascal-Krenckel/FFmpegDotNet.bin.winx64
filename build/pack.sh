@@ -54,8 +54,11 @@ label_of() {
     linuxarm64) echo "Linux ARM64" ;;
   esac
 }
-spdx_of() { case "$1" in lgpl) echo "LGPL-3.0-or-later" ;; gpl) echo "GPL-3.0-or-later" ;; esac; }
-license_name_of() { case "$1" in lgpl) echo "LGPL v3 or later" ;; gpl) echo "GPL v3 or later" ;; esac; }
+# Human-readable license name from the archive's LICENSE.txt, e.g. "GNU LESSER GENERAL PUBLIC LICENSE Version 3".
+license_name_of() {
+  local f="$WORK/licenses/$1.txt"
+  echo "$(grep -m1 -E 'GNU (LESSER |AFFERO )?GENERAL PUBLIC LICENSE' "$f" | sed 's/^ *//;s/ *$//') $(grep -m1 -oE 'Version [0-9.]+' "$f")"
+}
 asset_of() {
   local ext=tar.xz
   [[ "$2" == win* ]] && ext=zip
@@ -137,7 +140,11 @@ for lic in "${LICENSES[@]}"; do
       for f in "$dest"/*; do patchelf --set-rpath '$ORIGIN' "$f"; done
       chmod 0755 "$dest"/*
     fi
+    # The license text shipped in the BtbN archive is the package license (LGPL or GPL, as built).
     cp "$top/LICENSE.txt" "$dest/LICENSE.txt"
+    cp "$top/LICENSE.txt" "$stage/LICENSE.txt"
+    mkdir -p "$WORK/licenses"
+    cp "$top/LICENSE.txt" "$WORK/licenses/$lic.txt"
     rm -rf "$ex"
     echo "Staged: $(ls "$dest" | tr '\n' ' ')"
     echo "::endgroup::"
@@ -159,7 +166,7 @@ pack() { # stage dir
     -p:NuspecFile="$stage/package.nuspec" -p:NuspecBasePath="$stage"
 }
 
-common_metadata() { # id title description license
+common_metadata() { # id title description
   cat <<EOF
     <id>$1</id>
     <version>$VERSION</version>
@@ -167,7 +174,7 @@ common_metadata() { # id title description license
     <authors>$AUTHORS</authors>
     <owners>$AUTHORS</owners>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
-    <license type="expression">$4</license>
+    <license type="file">LICENSE.txt</license>
     <projectUrl>$REPO_URL</projectUrl>
     <repository type="git" url="$REPO_URL.git" />
     <readme>README.md</readme>
@@ -206,7 +213,7 @@ for lic in "${LICENSES[@]}"; do
 <?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
   <metadata>
-$(common_metadata "$id" "FFmpeg $LIC_UP binaries for $label" "$desc" "$(spdx_of "$lic")")
+$(common_metadata "$id" "FFmpeg $LIC_UP binaries for $label" "$desc")
     <dependencies>
       <dependency id="FFmpegDotNet._AutoGen" version="$AUTOGEN_RANGE" />
     </dependencies>
@@ -216,6 +223,7 @@ $(common_metadata "$id" "FFmpeg $LIC_UP binaries for $label" "$desc" "$(spdx_of 
     <file src="buildTransitive/$id.props" target="buildTransitive/" />
     <file src="buildTransitive/$id.props" target="build/" />
     <file src="README.md" target="" />
+    <file src="LICENSE.txt" target="" />
   </files>
 </package>
 EOF
@@ -229,6 +237,7 @@ meta_stage() { # id summary license deps...
   local id="$1" summary="$2" lic="$3"; shift 3
   local stage="$WORK/stage/$id"
   rm -rf "$stage"; mkdir -p "$stage"
+  cp "$WORK/licenses/$lic.txt" "$stage/LICENSE.txt"
   local deps=""
   for d in "$@"; do deps+="      <dependency id=\"$d\" version=\"[$VERSION]\" />"$'\n'; done
   write_readme "$id" "$summary" "ffmpeg-n$BRANCH-latest-{platform}-$lic-shared-$BRANCH" "$(license_name_of "$lic")" "$stage"
@@ -236,12 +245,13 @@ meta_stage() { # id summary license deps...
 <?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
   <metadata>
-$(common_metadata "$id" "$META_TITLE" "$META_DESC" "$(spdx_of "$lic")")
+$(common_metadata "$id" "$META_TITLE" "$META_DESC")
     <dependencies>
 $deps    </dependencies>
   </metadata>
   <files>
     <file src="README.md" target="" />
+    <file src="LICENSE.txt" target="" />
   </files>
 </package>
 EOF

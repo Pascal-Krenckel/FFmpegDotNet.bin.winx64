@@ -4,7 +4,7 @@
 
 * FFmpeg version: `@FFMPEG_VERSION@` (release branch @BRANCH@)
 * Source build: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) (`@ASSETS@`)
-* License: @LICENSE_NAME@
+* License: @LICENSE_NAME@, see `LICENSE.txt` (taken unchanged from the BtbN build)
 
 These packages are meant to be used with [FFmpegDotNet](https://www.nuget.org/packages/FFmpegDotNet/).
 The native files are copied to `./ffmpeg/{os}-{arch}/` (for example `ffmpeg/win-x64/` or `ffmpeg/linux-arm64/`) in your build output, where FFmpegDotNet finds them automatically.
