@@ -1,18 +1,89 @@
-name: Publish NuGet package
+# Builds the FFmpegDotNet.bin.* NuGet packages from the latest BtbN/FFmpeg-Builds
+# release-branch builds (e.g. 9.1 and 8.1) and publishes them to nuget.org.
+#
+# The NuGet version is derived from the FFmpeg version inside the build
+# (n9.1-10-g918444b930 -> 9.1.0.10), so the daily run only publishes something
+# new when the FFmpeg release branch actually moved. Already published versions
+# are skipped.
+#
+# Publishing uses nuget.org Trusted Publishing (OIDC). The trusted publishing
+# policy on nuget.org must point at this repository and this workflow file
+# (publish.yml). Without it, the publish job fails and nothing is pushed.
+
+name: Build and publish FFmpeg packages
 
 on:
+  schedule:
+    - cron: "17 14 * * *" # daily, after BtbN's daily autobuild (~12:30 UTC)
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: 'FFmpeg release branches, space separated (e.g. "9.1 8.1"). Empty = all branches BtbN currently builds.'
+        required: false
+        default: ""
+      publish:
+        description: "Push the packages to nuget.org"
+        type: boolean
+        default: true
   push:
-    tags:
-      - "v*"
+    branches: [master]
+    paths:
+      - "build/**"
+      - ".github/workflows/publish.yml"
+  pull_request:
+    paths:
+      - "build/**"
+      - ".github/workflows/publish.yml"
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: ffmpeg-packages-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BTBN_BASE_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest
 
 jobs:
-  publish:
-    runs-on: windows-latest
+  discover:
+    name: Find FFmpeg release branches
+    runs-on: ubuntu-latest
+    outputs:
+      branches: ${{ steps.find.outputs.branches }}
+      newest: ${{ steps.find.outputs.newest }}
+    steps:
+      - id: find
+        shell: bash
+        env:
+          REQUESTED: ${{ github.event.inputs.branches }}
+        run: |
+          set -euo pipefail
+          available="$(curl -fsSL --retry 3 "$BTBN_BASE_URL/checksums.sha256" \
+            | grep -oP 'ffmpeg-n\K[0-9]+\.[0-9]+(?=-latest-)' | sort -uV)"
+          echo "BtbN release branches: $(echo $available)"
+          if [[ -n "${REQUESTED// /}" ]]; then
+            for b in $REQUESTED; do
+              grep -qx "$b" <<<"$available" || { echo "::error::Branch $b is not built by BtbN (available: $(echo $available))"; exit 1; }
+            done
+            selected="$(tr ' ' '\n' <<<"$REQUESTED" | grep . | sort -uV)"
+          else
+            selected="$available"
+          fi
+          [[ -n "$selected" ]] || { echo "::error::No release branches found"; exit 1; }
+          newest="$(tail -n1 <<<"$available")"
+          echo "branches=$(jq -cn --arg s "$selected" '$s | split("\n")')" >> "$GITHUB_OUTPUT"
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
+          echo "Selected: $(echo $selected), newest: $newest"
 
+  pack:
+    name: Pack FFmpeg ${{ matrix.branch }}
+    needs: discover
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJson(needs.discover.outputs.branches) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -20,13 +91,46 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - uses: NuGet/setup-nuget@v2
+      - name: Install tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q patchelf unzip xz-utils
 
       - name: Pack
-        shell: pwsh
+        shell: bash
         run: |
-          nuget pack FFmpegDotNet.bin.winx64/FFmpegDotNet.bin.winx64.nuspec `
-            -OutputDirectory artifacts
+          legacy=""
+          # The deprecated FFmpegDotNet.bin.winx64 redirect package follows the newest branch only.
+          [[ "${{ matrix.branch }}" == "${{ needs.discover.outputs.newest }}" ]] && legacy="--legacy"
+          WORK_DIR="$RUNNER_TEMP/work" build/pack.sh "${{ matrix.branch }}" "$RUNNER_TEMP/nupkgs" $legacy
+          cat "$RUNNER_TEMP/nupkgs/version.env" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nupkgs-${{ matrix.branch }}
+          path: ${{ runner.temp }}/nupkgs/*.nupkg
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish to nuget.org
+    needs: pack
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nupkgs-*
+          path: nupkgs
+          merge-multiple: true
 
       - name: NuGet login (OIDC)
         id: login
@@ -34,16 +138,20 @@ jobs:
         with:
           user: Krenckel
 
-      - name: Publish
-        shell: pwsh
+      - name: Push
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
-          $package = Get-ChildItem "artifacts/*.nupkg" | Select-Object -First 1
-
-          if (-not $package) {
-              throw "No NuGet package found in artifacts directory"
-          }
-
-          dotnet nuget push $package.FullName `
-            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" `
-            --source https://api.nuget.org/v3/index.json `
-            --skip-duplicate
+          set -euo pipefail
+          push() { dotnet nuget push "$1" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate --timeout 1800; }
+          # Platform packages first, then the meta / redirect packages that depend on them.
+          for f in nupkgs/FFmpegDotNet.bin.*.*.*.nupkg; do
+            case "$(basename "$f")" in
+              FFmpegDotNet.bin.lgpl.[0-9]*|FFmpegDotNet.bin.gpl.[0-9]*|FFmpegDotNet.bin.winx64.*) ;;
+              *) push "$f" ;;
+            esac
+          done
+          for f in nupkgs/FFmpegDotNet.bin.lgpl.[0-9]*.nupkg nupkgs/FFmpegDotNet.bin.gpl.[0-9]*.nupkg nupkgs/FFmpegDotNet.bin.winx64.*.nupkg; do
+            if [[ -e "$f" ]]; then push "$f"; fi
+          done

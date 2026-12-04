@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from build/templates/platform.props for @PACKAGE_ID@ -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Condition="'$(PlatformTarget)' == '' Or '$(PlatformTarget)' == 'AnyCPU' Or '$(PlatformTarget)' == '@ARCH@'">
+    <None Include="$(MSBuildThisFileDirectory)..\ffmpeg\@RID@\*">
+      <Link>ffmpeg\@RID@\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Visible>false</Visible>
+    </None>
+  </ItemGroup>
+@EXTRA@
+</Project>
