@@ -2,9 +2,13 @@
 # release-branch builds (e.g. 9.1 and 8.1) and publishes them to nuget.org.
 #
 # The NuGet version is derived from the FFmpeg version inside the build
-# (n9.1-10-g918444b930 -> 9.1.0.10), so the daily run only publishes something
-# new when the FFmpeg release branch actually moved. Already published versions
-# are skipped.
+# (n9.1-10-g918444b930 -> 9.1.0.10). The daily run first reads that version from
+# BtbN's zip via HTTP range requests (no full download) and only downloads and
+# packs a branch when that version is not on nuget.org yet. On most days nothing
+# is downloaded, packed or stored.
+#
+# Packages are pushed straight from the pack job; artifacts are only uploaded
+# (kept 1 day) when the push fails or when a manual run disables publishing.
 #
 # Publishing uses nuget.org Trusted Publishing (OIDC). The trusted publishing
 # policy on nuget.org must point at this repository and this workflow file
@@ -22,9 +26,13 @@ on:
         required: false
         default: ""
       publish:
-        description: "Push the packages to nuget.org"
+        description: "Push the packages to nuget.org (off = keep them as a 1-day artifact instead)"
         type: boolean
         default: true
+      force:
+        description: "Pack even if the version is already on nuget.org"
+        type: boolean
+        default: false
   push:
     branches: [master]
     paths:
@@ -47,18 +55,32 @@ env:
 
 jobs:
   discover:
-    name: Find FFmpeg release branches
+    name: Find new FFmpeg versions
     runs-on: ubuntu-latest
     outputs:
       branches: ${{ steps.find.outputs.branches }}
       newest: ${{ steps.find.outputs.newest }}
+      publish: ${{ steps.find.outputs.publish }}
     steps:
+      - uses: actions/checkout@v4
+
       - id: find
         shell: bash
         env:
           REQUESTED: ${{ github.event.inputs.branches }}
+          FORCE: ${{ github.event.inputs.force }}
+          PUBLISH_INPUT: ${{ github.event.inputs.publish }}
         run: |
           set -euo pipefail
+          source build/version.sh
+
+          publish=false
+          if [[ "$GITHUB_REF" == "refs/heads/master" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == "schedule" ]] || [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_INPUT" == "true" ]]; then
+              publish=true
+            fi
+          fi
+
           available="$(curl -fsSL --retry 3 "$BTBN_BASE_URL/checksums.sha256" \
             | grep -oP 'ffmpeg-n\K[0-9]+\.[0-9]+(?=-latest-)' | sort -uV)"
           echo "BtbN release branches: $(echo $available)"
@@ -66,20 +88,49 @@ jobs:
             for b in $REQUESTED; do
               grep -qx "$b" <<<"$available" || { echo "::error::Branch $b is not built by BtbN (available: $(echo $available))"; exit 1; }
             done
-            selected="$(tr ' ' '\n' <<<"$REQUESTED" | grep . | sort -uV)"
+            candidates="$(tr ' ' '\n' <<<"$REQUESTED" | grep . | sort -uV)"
           else
-            selected="$available"
+            candidates="$available"
           fi
-          [[ -n "$selected" ]] || { echo "::error::No release branches found"; exit 1; }
-          newest="$(tail -n1 <<<"$available")"
-          echo "branches=$(jq -cn --arg s "$selected" '$s | split("\n")')" >> "$GITHUB_OUTPUT"
-          echo "newest=$newest" >> "$GITHUB_OUTPUT"
-          echo "Selected: $(echo $selected), newest: $newest"
+          [[ -n "$candidates" ]] || { echo "::error::No release branches found"; exit 1; }
+
+          # The gpl meta package is pushed last, so if it exists the whole set exists.
+          published="$(curl -fsSL --retry 3 https://api.nuget.org/v3-flatcontainer/ffmpegdotnet.bin.gpl/index.json || echo '{"versions":[]}')"
+
+          selected=()
+          for b in $candidates; do
+            fv="$(python3 -I build/ffmpeg-version.py "$BTBN_BASE_URL/ffmpeg-n$b-latest-win64-lgpl-shared-$b.zip")"
+            nv="$(nuget_version_of "$fv")"
+            if jq -e --arg v "$nv" '.versions | index($v)' <<<"$published" >/dev/null; then
+              state="already on nuget.org"
+              # Re-pack anyway when forced, or to validate changes on pushes / PRs (no publish there).
+              if [[ "$FORCE" == "true" || "$GITHUB_EVENT_NAME" == "push" || "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+                selected+=("$b")
+              fi
+            else
+              state="new"
+              selected+=("$b")
+            fi
+            echo "FFmpeg $b: $fv -> $nv ($state)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+          if [[ ${#selected[@]} -eq 0 ]]; then
+            echo "Nothing new to pack." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo 'branches=[]' >> "$GITHUB_OUTPUT"
+          else
+            echo "branches=$(printf '%s\n' "${selected[@]}" | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+          fi
+          echo "newest=$(tail -n1 <<<"$available")" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
   pack:
     name: Pack FFmpeg ${{ matrix.branch }}
     needs: discover
+    if: needs.discover.outputs.branches != '[]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -101,57 +152,46 @@ jobs:
           # The deprecated FFmpegDotNet.bin.winx64 redirect package follows the newest branch only.
           [[ "${{ matrix.branch }}" == "${{ needs.discover.outputs.newest }}" ]] && legacy="--legacy"
           WORK_DIR="$RUNNER_TEMP/work" build/pack.sh "${{ matrix.branch }}" "$RUNNER_TEMP/nupkgs" $legacy
+          rm -rf "$RUNNER_TEMP/work"
           cat "$RUNNER_TEMP/nupkgs/version.env" >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: nupkgs-${{ matrix.branch }}
-          path: ${{ runner.temp }}/nupkgs/*.nupkg
-          retention-days: 7
-          compression-level: 0
-
-  publish:
-    name: Publish to nuget.org
-    needs: pack
-    if: >-
-      github.ref == 'refs/heads/master' &&
-      (github.event_name == 'schedule' ||
-       (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: nupkgs-*
-          path: nupkgs
-          merge-multiple: true
 
       - name: NuGet login (OIDC)
         id: login
+        if: needs.discover.outputs.publish == 'true'
         uses: NuGet/login@v1
         with:
           user: Krenckel
 
-      - name: Push
+      - name: Push to nuget.org
+        id: push
+        if: needs.discover.outputs.publish == 'true'
         shell: bash
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/nupkgs"
           push() { dotnet nuget push "$1" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate --timeout 1800; }
-          # Platform packages first, then the meta / redirect packages that depend on them.
-          for f in nupkgs/FFmpegDotNet.bin.*.*.*.nupkg; do
-            case "$(basename "$f")" in
+          # Platform packages first, then the meta / redirect packages that depend on them
+          # (FFmpegDotNet.bin.gpl last: the discover job checks for it).
+          for f in FFmpegDotNet.bin.*.*.*.nupkg; do
+            case "$f" in
               FFmpegDotNet.bin.lgpl.[0-9]*|FFmpegDotNet.bin.gpl.[0-9]*|FFmpegDotNet.bin.winx64.*) ;;
               *) push "$f" ;;
             esac
           done
-          for f in nupkgs/FFmpegDotNet.bin.lgpl.[0-9]*.nupkg nupkgs/FFmpegDotNet.bin.gpl.[0-9]*.nupkg nupkgs/FFmpegDotNet.bin.winx64.*.nupkg; do
+          for f in FFmpegDotNet.bin.winx64.*.nupkg FFmpegDotNet.bin.lgpl.[0-9]*.nupkg FFmpegDotNet.bin.gpl.[0-9]*.nupkg; do
             if [[ -e "$f" ]]; then push "$f"; fi
           done
+
+      # Only keep the (~650 MB) packages when they were not published, so they can be
+      # inspected or uploaded by hand. Kept for 1 day to save Actions storage.
+      - uses: actions/upload-artifact@v4
+        if: >-
+          failure() || (github.event_name == 'workflow_dispatch' && needs.discover.outputs.publish != 'true')
+        with:
+          name: nupkgs-${{ matrix.branch }}
+          path: ${{ runner.temp }}/nupkgs/*.nupkg
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
