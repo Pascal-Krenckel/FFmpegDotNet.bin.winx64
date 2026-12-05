@@ -42,9 +42,9 @@ Pin the major/minor you need, e.g. `Version="[8.1,8.2)"` to stay on FFmpeg 8.1.
 
 [`.github/workflows/publish.yml`](.github/workflows/publish.yml) runs daily (and on demand):
 
-1. Reads BtbN's `checksums.sha256` to find the current release branches.
-2. Runs [`build/pack.sh`](build/pack.sh) per branch: downloads the 8 archives (lgpl/gpl × win64/winarm64/linux64/linuxarm64), verifies the checksums, stages the files, and packs 8 platform packages + 2 meta packages (+ the `FFmpegDotNet.bin.winx64` redirect for the newest branch).
-3. Pushes them to nuget.org with Trusted Publishing; versions that already exist are skipped.
+1. Reads BtbN's `checksums.sha256` to find the current release branches, reads each branch's FFmpeg version straight from the zip with HTTP range requests ([`build/ffmpeg-version.py`](build/ffmpeg-version.py), a few hundred KB), and stops there when that version is already on nuget.org.
+2. Only for new versions, runs [`build/pack.sh`](build/pack.sh) per branch: downloads the 8 archives (lgpl/gpl × win64/winarm64/linux64/linuxarm64), verifies the checksums, stages the files, and packs 8 platform packages + 2 meta packages (+ the `FFmpegDotNet.bin.winx64` redirect for the newest branch).
+3. Pushes them to nuget.org with Trusted Publishing from the same job. Packages are only kept as an artifact (1 day) when the push fails or a manual run turns publishing off.
 
 Build locally (Linux, needs `curl`, `unzip`, `xz`, `patchelf` and the .NET SDK):
 
