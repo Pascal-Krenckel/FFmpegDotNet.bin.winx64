@@ -40,7 +40,7 @@ Pin the major/minor you need, e.g. `Version="[8.1,8.2)"` to stay on FFmpeg 8.1.
 
 ## How it is built
 
-[`.github/workflows/publish.yml`](.github/workflows/publish.yml) runs daily (and on demand):
+[`.github/workflows/publish.yml`](.github/workflows/publish.yml) runs monthly on the 1st (and on demand from the Actions tab):
 
 1. Reads BtbN's `checksums.sha256` to find the current release branches, reads each branch's FFmpeg version straight from the zip with HTTP range requests ([`build/ffmpeg-version.py`](build/ffmpeg-version.py), a few hundred KB), and stops there when that version is already on nuget.org.
 2. Only for new versions, runs [`build/pack.sh`](build/pack.sh) per branch: downloads the 8 archives (lgpl/gpl × win64/winarm64/linux64/linuxarm64), verifies the checksums, stages the files, and packs 8 platform packages + 2 meta packages (+ the `FFmpegDotNet.bin.winx64` redirect for the newest branch).
